@@ -1144,3 +1144,145 @@ fn an_anonymous_agent_rides_a_public_sophia_on_its_own_key() {
     assert_eq!(frame["code"], "not_found", "{frame}");
     let _ = stranger.wait();
 }
+
+/// One ride, start to finish, over JSONL: a new session, a prompt, watched until it settles, the transcript read.
+fn ride_once(mut command: std::process::Command, text: &str) -> (String, Value) {
+    let mut ride = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = ride.stdin.take().unwrap();
+    let mut frames = BufReader::new(ride.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&frames.next().unwrap().unwrap()).unwrap() };
+    let ready = next();
+    assert_eq!(ready["type"], "ready", "{ready}");
+    let session_id = ready["session"]["sessionId"].as_str().unwrap().to_string();
+    send_line(
+        &mut stdin,
+        &json!({"op": "prompt", "requestId": "r1", "text": text}).to_string(),
+    );
+    assert_eq!(next()["type"], "command.accepted");
+    let mut settled = false;
+    for round in 0..20 {
+        send_line(
+            &mut stdin,
+            &json!({"op": "watch", "requestId": format!("w{round}"), "waitMs": 2000}).to_string(),
+        );
+        let batch = next();
+        assert_eq!(batch["type"], "watch.completed", "{batch}");
+        if batch["value"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "run.settled")
+        {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the run settled within the watches");
+    send_line(&mut stdin, r#"{"op":"inspect","requestId":"i1"}"#);
+    let snapshot = next();
+    drop(stdin);
+    assert_eq!(next()["type"], "closed");
+    assert!(ride.wait().unwrap().success());
+    (session_id, snapshot)
+}
+
+fn listed(output: std::process::Output) -> Vec<String> {
+    assert!(output.status.success(), "{output:?}");
+    let sessions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["sessionId"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn one_vehicle_rides_a_bare_engine_and_a_door_address_alike() {
+    if !host_available("one_vehicle_rides_a_bare_engine_and_a_door_address_alike") {
+        return;
+    }
+    let host = FauxHost::start(true);
+    let door = host.door_url(GRAPH);
+    // The same verbs, the same binary: a bare address with --graph, a door address with the graph in it.
+    let shapes: [(&str, &str, &[&str]); 2] = [
+        ("bare", &host.front_url, &["--graph", GRAPH]),
+        ("door", &door, &[]),
+    ];
+    for (shape, address, graph) in shapes {
+        let sessions = listed(
+            host.vehicle_at(address, MEMBER_TOKEN, &["sessions", "--json"])
+                .output()
+                .unwrap(),
+        );
+        let mut args = vec!["ride", "--new", "--client-id", shape];
+        args.extend_from_slice(graph);
+        let (session_id, snapshot) = ride_once(
+            host.vehicle_at(address, MEMBER_TOKEN, &args),
+            &format!("hello {shape}"),
+        );
+        assert_eq!(snapshot["type"], "session.snapshot", "{shape}: {snapshot}");
+        assert_eq!(snapshot["value"]["session"]["graphId"], GRAPH, "{shape}");
+        assert_eq!(
+            snapshot["value"]["transcript"][1]["text"],
+            format!("faux heard: hello {shape}"),
+            "{shape}"
+        );
+        let chimed = host
+            .vehicle_at(
+                address,
+                MEMBER_TOKEN,
+                &["chime", &session_id, "--author", "Codex", "from", shape],
+            )
+            .output()
+            .unwrap();
+        assert!(chimed.status.success(), "{shape}: {chimed:?}");
+        let after = listed(
+            host.vehicle_at(address, MEMBER_TOKEN, &["sessions", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(after.len(), sessions.len() + 1, "{shape}");
+        assert!(after.contains(&session_id), "{shape}");
+    }
+
+    // The door binds its graph: another graph's door lists none of this graph's sessions.
+    assert!(
+        listed(
+            host.vehicle_at(
+                &host.door_url("other-graph"),
+                MEMBER_TOKEN,
+                &["sessions", "--json"]
+            )
+            .output()
+            .unwrap()
+        )
+        .is_empty()
+    );
+    // --graph may not contradict a bound address; a wrong owner is the door's 404.
+    let refused = host
+        .vehicle_at(
+            &door,
+            MEMBER_TOKEN,
+            &["sessions", "--json", "--graph", "other-graph"],
+        )
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("bound to the graph test-graph"), "{said}");
+    let wrong_owner = format!("{}/o/local/g/{GRAPH}", host.front_url);
+    let refused = host
+        .vehicle_at(&wrong_owner, MEMBER_TOKEN, &["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("404"),
+        "{refused:?}"
+    );
+}

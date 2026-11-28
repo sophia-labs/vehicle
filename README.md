@@ -162,6 +162,11 @@ The Sophia home is chosen by the same ordered rule every Sophia tool uses: `--ho
 it (the ids `sophia home --json` prints) and the address a ride would use. A `VEHICLE_*` variable wins over its
 `SOPHIA_*` counterpart when both are set.
 
+The address may be a bare engine (`http://127.0.0.1:7674`) or a door address bound to one graph
+(`http://127.0.0.1:7674/o/user:owner/g/<graph>`, the shape hosted Sophia hands out). A door address keeps its
+prefix on every request, event streams included, and binds its graph: `--graph` may repeat that graph but not name
+another.
+
 A key or token is sent only as `Authorization: Bearer …` to gardend. It is never printed, logged or put in a URL.
 
 ### `vehicle room`
