@@ -2,7 +2,9 @@
 //! throwaway profile and a free port, with the faux `vehicle-host` as its service `vehicle`
 //! (`GARDEN_VEHICLE_MANIFEST`). gardend authenticates the key and a member token, mints identity, binds the
 //! graph and streams; the room, the chimes and the JSONL ride go through it as they would on a laptop.
-//! Without the variable the test says SKIPPED.
+//! The second test goes through gardend's door (`/o/<owner>/g/<graph>`, the hosted address shape), which lets
+//! service routes through from gardend's round-4 door on (commit fcfe1ea); an older gardend fails it with a
+//! message saying so. Without the variable both tests say SKIPPED.
 
 mod support;
 
@@ -255,4 +257,201 @@ fn rooms_chimes_and_rides_go_through_gardend() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(driver.inspect(&session_id).unwrap().session.lease.is_none());
+}
+
+const DOOR_GRAPH: &str = "door-leg";
+
+/// What `vehicle` prints or answers, with only `SOPHIA_DOOR` and `SOPHIA_TOKEN` naming where and who.
+fn vehicle_at_door(door: &str, token: &str, home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vehicle"));
+    command.args(args).env_clear();
+    for name in ["PATH", "TERM"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("HOME", home)
+        .env("SOPHIA_DOOR", door)
+        .env("SOPHIA_TOKEN", token);
+    command
+}
+
+#[test]
+fn one_vehicle_rides_through_gardends_door() {
+    let Some(binary) = gardend_binary("one_vehicle_rides_through_gardends_door") else {
+        return;
+    };
+    let gardend = Gardend::start(binary);
+    let owner_key = Credential::from_key_file(&gardend.key_file()).unwrap();
+    let http = reqwest::blocking::Client::new();
+    let bearer = owner_key.bearer_header();
+
+    // A graph to ride on (the door answers only for a graph that exists), and the owner the door names.
+    let made = http
+        .post(format!("{}/graphs", gardend.url))
+        .header("authorization", &bearer)
+        .json(&json!({"graph_id": DOOR_GRAPH, "title": "Door leg"}))
+        .send()
+        .unwrap();
+    assert!(
+        made.status().is_success(),
+        "create graph: {}",
+        made.status()
+    );
+    let me: Value = http
+        .get(format!("{}/me/capabilities", gardend.url))
+        .header("authorization", &bearer)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let owner = me["subject"]
+        .as_str()
+        .expect("/me/capabilities names the owner");
+    let door = format!("{}/o/{owner}/g/{DOOR_GRAPH}", gardend.url);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = http
+            .get(format!("{door}/services/vehicle/g/{DOOR_GRAPH}/sessions"))
+            .header("authorization", &bearer)
+            .send()
+            .unwrap();
+        let status = answer.status();
+        let body = answer.text().unwrap_or_default();
+        if status.is_success() {
+            break;
+        }
+        assert!(
+            !body.contains("disabled in a single-graph"),
+            "this gardend's door refuses service routes ({status} {body}): it predates the round-4 door (fcfe1ea)"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the door never answered: {status} {body}"
+        );
+        thread::sleep(Duration::from_millis(250));
+    }
+    let member = gardend.member_token();
+    let member = member.header_value().to_string();
+
+    // The host suite, straight at the door: 33 checks, two skipped (no unbound base under a door; a host with a
+    // model).
+    let suite = Command::new("node")
+        .arg(repo_root().join("conformance/ride-host/run.mjs"))
+        .arg("--base")
+        .arg(format!("{door}/services/vehicle/g/{DOOR_GRAPH}"))
+        .args([
+            "--token",
+            owner_key.header_value(),
+            "--token2",
+            &member,
+            "--graph",
+            DOOR_GRAPH,
+        ])
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&suite.stdout);
+    assert!(
+        suite.status.success() && printed.contains(" 0 fail, 0 harness error, 2 skip"),
+        "the ride host suite at the door:\n{printed}"
+    );
+
+    // The unmodified client, told only the door and a member token.
+    let home = gardend.dir.path().join("client-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let listed = vehicle_at_door(&door, &member, &home, &["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut ride = vehicle_at_door(
+        &door,
+        &member,
+        &home,
+        &["ride", "--new", "--client-id", "door-agent"],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdin = ride.stdin.take().unwrap();
+    let mut frames = std::io::BufRead::lines(std::io::BufReader::new(ride.stdout.take().unwrap()));
+    let mut next = || -> Value { serde_json::from_str(&frames.next().unwrap().unwrap()).unwrap() };
+    let ready = next();
+    assert_eq!(ready["type"], "ready", "{ready}");
+    assert_eq!(ready["session"]["graphId"], DOOR_GRAPH);
+    let session_id = ready["session"]["sessionId"].as_str().unwrap().to_string();
+    support::send_line(
+        &mut stdin,
+        r#"{"op":"prompt","requestId":"d1","text":"hello through the door"}"#,
+    );
+    assert_eq!(next()["type"], "command.accepted");
+    let mut settled = false;
+    for round in 0..20 {
+        support::send_line(
+            &mut stdin,
+            &json!({"op": "watch", "requestId": format!("w{round}"), "waitMs": 2000}).to_string(),
+        );
+        let batch = next();
+        if batch["value"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "run.settled")
+        {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the run settled through the door");
+    support::send_line(&mut stdin, r#"{"op":"inspect","requestId":"i1"}"#);
+    let snapshot = next();
+    assert_eq!(
+        snapshot["value"]["transcript"][1]["text"],
+        "faux heard: hello through the door"
+    );
+    drop(stdin);
+    assert_eq!(next()["type"], "closed");
+    assert!(ride.wait().unwrap().success());
+
+    let chimed = vehicle_at_door(
+        &door,
+        &member,
+        &home,
+        &[
+            "chime",
+            &session_id,
+            "--author",
+            "Codex",
+            "at",
+            "the",
+            "door",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(chimed.status.success(), "{chimed:?}");
+    assert!(String::from_utf8_lossy(&chimed.stdout).starts_with("pending"));
+
+    // The room in a terminal, at the door, streaming. (The room's credential is the member's own session's
+    // owner: the member started it.)
+    let token_file = gardend.dir.path().join("member-key.json");
+    std::fs::write(&token_file, json!({"key": member}).to_string()).unwrap();
+    let mut room = Tty::spawn(
+        &door,
+        &token_file,
+        &["room", &session_id, "--client-id", "door-tty"],
+    );
+    room.wait_text("driver=you");
+    room.wait_text("sse");
+    room.wait_text("Codex");
+    room.type_keys("the room at the door\r");
+    room.wait_text("faux heard: the room at the door");
+    room.frame("09-door-room");
+    room.type_keys("\x03");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while room.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the room did not leave");
+        thread::sleep(Duration::from_millis(50));
+    }
 }
