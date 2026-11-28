@@ -207,7 +207,17 @@ fn the_durable_object_host_passes_the_suite_and_survives_sigkill() {
     let base = format!("http://127.0.0.1:{port}/services/vehicle/g/{GRAPH}");
     let health = format!("http://127.0.0.1:{port}/services/vehicle/health");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !reqwest::blocking::get(&health).is_ok_and(|r| r.status().is_success()) {
+    // A short timeout per probe: wrangler accepts connections before the Worker is ready to answer them.
+    let probe = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .unwrap();
+    while !probe
+        .get(&health)
+        .send()
+        .is_ok_and(|r| r.status().is_success())
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "wrangler dev did not start"
