@@ -142,14 +142,33 @@ fn the_sqlite_reference_host_survives_sigkill() {
 
 /// A process group: wrangler, its inner node and workerd. Dropped, the whole group gets SIGKILL (they do not all
 /// stop on a TERM to the leader).
+/// A child leading its own process group: dropping it SIGKILLs the whole group (wrangler, its node child and
+/// workerd) and waits until no process of the group is left. procps `kill` needs `--` before a negative pid
+/// (a process group); without it the group is not signalled and the leader's wait never returns.
 struct Group(std::process::Child);
 
 impl Drop for Group {
     fn drop(&mut self) {
+        let group = format!("-{}", self.0.id());
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", self.0.id())])
+            .args(["-s", "KILL", "--", &group])
             .status();
         let _ = self.0.wait();
+        for _ in 0..100 {
+            let alive = Command::new("kill")
+                .args(["-s", "0", "--", &group])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !alive {
+                return;
+            }
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &group])
+                .status();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        eprintln!("process group {group} outlived SIGKILL for 10 s");
     }
 }
 
@@ -199,6 +218,7 @@ fn the_durable_object_host_passes_the_suite_and_survives_sigkill() {
             "warn",
         ])
         .env("WRANGLER_SEND_METRICS", "false")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // Its own process group, so the drop below ends wrangler and the runtime it starts.

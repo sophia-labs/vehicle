@@ -59,9 +59,18 @@ class Host {
     }
     return this;
   }
+  /** SIGKILL the whole process group (wrangler starts a node child and workerd children), then wait until no
+   *  process of the group is left, so nothing of this host outlives the call. */
   async kill() {
-    try { process.kill(-this.child.pid, 'SIGKILL'); } catch {}
-    return this.exited;
+    const group = -this.child.pid;
+    try { process.kill(group, 'SIGKILL'); } catch {}
+    const exit = await this.exited;
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(group, 0); } catch { return exit; } // ESRCH: the group is empty
+      try { process.kill(group, 'SIGKILL'); } catch {}
+      await sleep(100);
+    }
+    throw new Error(`${this.name}: processes of group ${this.child.pid} outlived SIGKILL for 10 s`);
   }
 }
 
