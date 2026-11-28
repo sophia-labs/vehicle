@@ -104,7 +104,7 @@ Every response is one frame, as v1's stdio frames:
 {"protocol":"sophia.vehicle-ride.v2","type":"error","code":"lease_held","message":"...","details":{"holder":{...}}}
 ```
 
-A replayed request carries `"replayed": true` beside the original frame. Types: `session.created`,
+A replayed request carries `"replayed": true` beside the original frame (for `POST /sessions`, inside `value`). Types: `session.created`,
 `session.list`, `session.snapshot`, `session.renamed`, `session.deleted`, `driver.claimed`, `driver.released`,
 `command.accepted`, `command.cancelled`, `session.forked`, `session.cloned`, `room.policy`, `chime.accepted`,
 `chime.rejected`, `closed`, `watch.completed`, `session.capsule`, `error`.
@@ -142,8 +142,9 @@ A replayed request carries `"replayed": true` beside the original frame. Types: 
 
 One driver at a time. The creating client holds the lease unless it passed `claim: false`. Every mutation
 (`prompt`, `follow_up`, `steer`, `abort`, `cancel`, `shutdown`, `set_room_policy`, `accept_chime`, `reject_chime`)
-requires the exact lease: same principal and same client id. A lease expires after `ttlMs` without use and is
-renewed by use; it survives a host restart (it is rebuilt from the event log). `fork` and `clone` need only
+requires the exact lease: same principal and same client id. A lease expires `ttlMs` after it was claimed or
+last renewed; a command by the holder renews it to a full `ttlMs` (`lease.renewed`) only once less than half of
+the TTL is left. It survives a host restart (it is rebuilt from the event log). `fork` and `clone` need only
 ownership: they do not touch the source, and the new session's lease goes to the calling client.
 
 **Takeover.** The same person in another tab, browser or terminal is another client: `claim` is `lease_held` for it
@@ -223,8 +224,10 @@ to the model as one note, ids only). `commandId` defaults to `requestId`. A comm
 `accepted → queued → delivered → completed | aborted | failed`, or ends `cancelled` or `interrupted` (its body
 died with the host). `disposition` is pi's: `started`, `queued` or `handled`.
 
-**Idempotency.** `requestId` is the key, per session (per principal for `POST /sessions`). A repeated request
-with the same body returns the original frame with `replayed: true` and does nothing; the same `requestId` with
+**Idempotency.** `requestId` is the key: per principal for `POST /sessions`, per session and principal for
+chimes, and per session for claim, release and commands (one space for the three). A repeated request with the
+same body returns the original frame with `replayed: true` (beside the frame's `type`; for `POST /sessions`
+inside `value`) and does nothing, answered before any state check; the same `requestId` with
 a different body is `request_id_conflict`. Refused requests (lease, validation) are not remembered, so a retry
 after claiming succeeds. Accepted requests are kept in `commands.jsonl` and survive restarts.
 

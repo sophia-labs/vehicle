@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // A reference ride host (`sophia.vehicle-ride.v2`), written from docs/ride-protocol.md and protocol/ride-v2.md
-// alone. No model, no body: text commands answer 503 model_unavailable (see README in the report).
+// alone, then corrected against the suite. It is a host in the no-model profile (docs/ride-protocol.md, "Hosts
+// without a model"): no model, no body; text commands answer 503 model_unavailable.
 //
 //   node serve.mjs --port <p> --token <t> [--token2 <t2>]
 //
@@ -76,9 +77,10 @@ async function currentLease(sid) {
   }
   return { version, lease };
 }
+const leaseEvent = (l) => ({ clientId: l.clientId, principal: l.principal, claimedAt: l.claimedAt, expiresAt: Date.parse(l.expiresAt) });
 async function setLease(sid, version, lease, type, extra = {}) {
   if (!(await store.casLease(sid, version, lease))) no(409, 'lease_held', 'the lease changed under this request');
-  await store.append(sid, type, { ...(lease ? leaseView(lease) : {}), ...extra });
+  await store.append(sid, type, { ...(lease ? leaseEvent(lease) : {}), ...extra });
 }
 const newLease = (ctx, ttlMs) => {
   const now = Date.now();
@@ -104,8 +106,8 @@ async function idempotent(scope, requestId, verb, body, fn) {
   if (seen) {
     if (seen.bodyHash !== bodyHash) no(409, 'request_id_conflict', `requestId ${requestId} was used with another body`);
     const replay = structuredClone(seen.frame);
-    replay.body.replayed = true;
-    replay.body.value = { ...replay.body.value, replayed: true };
+    if (verb === 'create') replay.body.value = { ...replay.body.value, replayed: true };
+    else replay.body.replayed = true;
     if (replay.status === 201) replay.status = 200;
     return replay;
   }
@@ -131,15 +133,16 @@ async function createSession(ctx, body) {
   need(body.profile === undefined || ['chat', 'agent'].includes(body.profile), 'profile is chat or agent');
   return idempotent(`create:${ctx.principal}`, body.requestId, 'create', body, async () => {
     if (body.profile === 'agent') no(503, 'isolation_unavailable', 'this host runs no bodies');
+    if (body.model !== undefined && body.model !== 'none/none') no(400, 'model_unavailable', `model ${body.model} is not available on this host`);
     const now = new Date().toISOString();
     const meta = await store.createSession({
       sessionId: randomUUID(), principal: ctx.principal, graphId: ctx.graphId, profile: 'chat', access: 'write',
-      model: body.model || 'none/none', createdAt: now, updatedAt: now, title: normTitle(body.title),
+      model: 'none/none', createdAt: now, updatedAt: now, title: normTitle(body.title),
       budget: { maxTurns: body.budget?.maxTurns ?? 12, maxCostUsd: body.budget?.maxCostUsd ?? 0.25 },
     });
     const sid = meta.sessionId;
     await serial(sid, async () => {
-      await store.append(sid, 'session.created', { sessionId: sid, graphId: meta.graphId, profile: meta.profile, model: meta.model, principal: ctx.principal, clientId: ctx.clientId });
+      await store.append(sid, 'session.created', { sessionId: sid, graphId: meta.graphId, profile: meta.profile, access: meta.access, model: meta.model, budget: meta.budget });
       if (body.claim !== false) await setLease(sid, 0, newLease(ctx, 1_800_000), 'lease.claimed');
     });
     return frame(201, 'session.created', { session: await summary(meta) }, body.requestId);
@@ -205,12 +208,12 @@ async function command(ctx, meta, body) {
         if (!pending.some((c) => c.chimeId === body.chimeId)) no(409, 'chime_not_pending', `${body.chimeId} is not pending`);
         if (op === 'accept_chime') no(503, 'model_unavailable', 'this host has no model to run an accepted chime');
         await store.append(sid, 'chime.resolved', { chimeId: body.chimeId, status: 'rejected', by: ctx.clientId });
-        return ok('chime.rejected', { chimeId: body.chimeId, status: 'rejected' });
+        return ok('chime.rejected', { chimeId: body.chimeId });
       }
       case 'abort':
         await store.append(sid, 'command.accepted', { commandId, op });
         await store.append(sid, 'command.completed', { commandId, op });
-        return ok('command.accepted', { commandId, op, status: 'completed', disposition: 'handled' });
+        return ok('command.accepted', { command: { commandId, requestId: body.requestId, op, status: 'completed', result: { abortedRun: false } } });
       case 'cancel': return no(409, 'not_cancellable', `${body.commandId} is not queued`);
       case 'shutdown': {
         await setLease(sid, (await store.getLease(sid)).version, null, 'lease.released', { clientId: lease.clientId });
@@ -231,14 +234,14 @@ async function chime(ctx, sid, body) {
   need(typeof body.text === 'string' && body.text.length > 0 && body.text.length <= 16000, 'text is 1 to 16000 characters');
   const delivery = body.delivery ?? 'follow_up';
   need(['prompt', 'follow_up', 'steer'].includes(delivery), 'delivery is prompt, follow_up or steer');
-  return serial(sid, () => idempotent(`chime:${ctx.principal}`, body.requestId, 'chime', { sid, ...body }, async () => {
+  return serial(sid, () => idempotent(`chime:${sid}:${ctx.principal}`, body.requestId, 'chime', body, async () => {
     const { roomPolicy: policy } = await fold(sid);
     if (policy === 'observe' || policy === 'mute') return frame(200, 'chime.rejected', { disposition: 'rejected', policy }, body.requestId);
-    if (policy === 'co-drive' && (await currentLease(sid)).lease) no(503, 'model_unavailable', 'this host has no model to submit a chime to');
+    // co-drive on a host without a model: nothing can be submitted, so the chime is held as under suggest.
     const chimeId = `chime-${(await store.lastSeq(sid)) + 1}`; // the seq its chime.received is about to take
     const c = { chimeId, author: body.author, text: body.text, delivery, principal: ctx.principal, clientId: ctx.clientId, status: 'pending', receivedAt: new Date().toISOString() };
     await store.append(sid, 'chime.received', { chime: c });
-    return frame(200, 'chime.accepted', { disposition: 'pending', chimeId, policy }, body.requestId);
+    return frame(200, 'chime.accepted', { disposition: 'pending', chimeId, policy, ...(policy === 'co-drive' ? { message: 'this host has no model: held for the driver' } : {}) }, body.requestId);
   }));
 }
 
@@ -295,7 +298,7 @@ async function route(req, res, url, body) {
   const principal = principals.get(token);
   if (!principal) no(401, 'unauthorized', 'a known bearer token is required');
   const clientId = req.headers['x-vehicle-client-id'] ?? principal;
-  if (!isRid(clientId)) no(400, 'invalid_identity', 'x-vehicle-client-id is one line of at most 256 bytes');
+  if (!isRid(clientId)) no(400, 'invalid_request', 'x-vehicle-client-id is one line of at most 256 bytes');
   if (m[1] !== undefined && !GRAPH.test(m[1])) no(400, 'invalid_request', 'bad graph id');
   const ctx = { principal, clientId, graphId: m[1] ?? null };
   const at = (method) => { if (req.method !== method) no(405, 'method_not_allowed', `${req.method} ${rest}`); };
@@ -329,7 +332,7 @@ async function route(req, res, url, body) {
           need(b.title === null || typeof b.title === 'string', 'title is a string or null');
           const title = normTitle(b.title);
           await store.updateSession(sid, { title, updatedAt: new Date().toISOString() });
-          await store.append(sid, 'session.renamed', { title });
+          await store.append(sid, 'session.renamed', { title, by: ctx.clientId });
           return frame(200, 'session.renamed', { session: await summary(await store.getSession(sid)) }, b.requestId);
         }
         at('DELETE');

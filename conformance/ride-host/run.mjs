@@ -8,6 +8,9 @@
 //   http://127.0.0.1:7674/o/user:owner/g/notes/services/vehicle/g/notes
 // --token is sent as `Authorization: Bearer <t>`; --token2, another principal's, enables the isolation checks.
 // --graph, when given, is the graph id the host must report on the session it creates.
+// --unbound-base, the same host with no graph in the path (derived from --base when --base ends in /g/<graph> and
+// is not a door address); --other-graph, a graph id the session is not on (default ride-host-other);
+// --no-model, the host declares the no-model profile (docs/ride-protocol.md), which runs one more check.
 //
 // HTTP only (Node 22, no dependencies), no model call: the commands it sends are `set_room_policy`,
 // `reject_chime` and lease verbs. It creates one session and deletes it at the end; a host that keeps deleted
@@ -19,10 +22,17 @@ import { Suite, ensure, fail, isRed, parseArgs, printMatrix, skip } from './runn
 const PROTOCOL = 'sophia.vehicle-ride.v2';
 const a = parseArgs(process.argv.slice(2));
 if (!a.base || !a.token || a.base === true || a.token === true) {
-  console.error('usage: node conformance/ride-host/run.mjs --base <url ending where /sessions begins> --token <t> [--token2 <t2>] [--graph <g>] [--json out.jsonl]');
+  console.error('usage: node conformance/ride-host/run.mjs --base <url ending where /sessions begins> --token <t> [--token2 <t2>] [--graph <g>] [--unbound-base <url>] [--other-graph <g>] [--no-model] [--json out.jsonl]');
   process.exit(2);
 }
 const base = String(a.base).replace(/\/+$/, '');
+const graphOfBase = /\/g\/([^/]+)$/.exec(new URL(base).pathname)?.[1];
+const otherGraph = typeof a['other-graph'] === 'string' ? a['other-graph'] : 'ride-host-other';
+// The same host on another graph: every /g/<graph> of the base (a door's and the inner one) names the other graph.
+const otherBase = graphOfBase ? base.replace(new RegExp(`/g/${graphOfBase.replace(/[.]/g, '\\.')}(?=/|$)`, 'g'), `/g/${otherGraph}`) : undefined;
+const unboundBase = typeof a['unbound-base'] === 'string'
+  ? a['unbound-base'].replace(/\/+$/, '')
+  : graphOfBase && !/\/o\/[^/]+\/g\//.test(new URL(base).pathname) ? base.slice(0, -(`/g/${graphOfBase}`.length)) : undefined;
 const run = randomUUID().slice(0, 8);
 const clientA = `ride-host-a-${run}`;
 const clientB = `ride-host-b-${run}`;
@@ -30,12 +40,12 @@ let ids = 0;
 const rid = (what) => `rh-${run}-${what}-${++ids}`;
 
 /** One request: `{ status, body, ms }`; `body` is the parsed JSON (or the text when it is not JSON). */
-async function call(method, path, { token = a.token, client = clientA, body, query = '' } = {}) {
-  const headers = { accept: 'application/json', 'x-vehicle-client-id': client };
+async function call(method, path, { token = a.token, client = clientA, body, query = '', at = base, accept = 'application/json' } = {}) {
+  const headers = { accept, 'x-vehicle-client-id': client };
   if (token) headers.authorization = `Bearer ${token}`;
   if (body !== undefined) headers['content-type'] = 'application/json';
   const t0 = performance.now();
-  const response = await fetch(`${base}${path}${query}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(45_000) });
+  const response = await fetch(`${at}${path}${query}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(45_000) });
   const text = await response.text();
   let parsed;
   try { parsed = JSON.parse(text); } catch { parsed = text; }
@@ -157,6 +167,25 @@ const policy = (value, client = clientA) => call('POST', `/sessions/${state.sid}
 
 const createBody = { requestId: rid('create'), claim: false, title: `ride-host conformance ${run}` };
 
+await check('a-bad-token-is-refused', async () => {
+  const notes = [];
+  for (const [label, token] of [['a wrong token', `not-a-token-${run}`], ['no token', '']]) {
+    const r = await call('GET', '/sessions', { token });
+    ensure(r.status === 401, () => `${label}: expected 401, got ${show(r)}`);
+    if (r.body?.protocol === PROTOCOL) ensure(r.body.type === 'error' && r.body.code === 'unauthorized', () => `${label}: a ride frame, but not unauthorized: ${show(r)}`);
+    notes.push(`${label}: 401 ${r.body?.protocol === PROTOCOL ? 'ride frame unauthorized' : "a front's refusal (not a ride frame)"}`);
+  }
+  return notes.join('; ');
+});
+
+await check('an-overlong-client-id-is-refused', async () => {
+  // At most 256 bytes on one line; the host answers invalid_request (not invalid_identity, which is about the
+  // identity a front minted).
+  const r = await call('GET', '/sessions', { client: 'c'.repeat(300) });
+  refusal(r, 400, 'invalid_request');
+  frameOf(await call('GET', '/sessions', { client: 'c'.repeat(256) }), 200, 'session.list');
+});
+
 await check('create-returns-session-and-id', async () => {
   const r = await call('POST', '/sessions', { body: createBody });
   const frame = frameOf(r, 201, 'session.created');
@@ -185,6 +214,14 @@ await check('request-id-reused-with-another-body-conflicts', async () => {
   refusal(r, 409, 'request_id_conflict');
 });
 
+await check('create-without-a-graph-is-graph-required', async () => {
+  if (!unboundBase) skip('no unbound base (a door address has none; pass --unbound-base)');
+  const r = await call('POST', '/sessions', { at: unboundBase, body: { requestId: rid('create-unbound'), claim: false } });
+  const made = r.body?.value?.session?.sessionId;
+  if (made) await call('DELETE', `/sessions/${made}`, { at: unboundBase }).catch(() => {});
+  refusal(r, 400, 'graph_required');
+});
+
 await check('list-shows-the-created-session', async () => {
   const sid = needSession();
   const frame = frameOf(await call('GET', '/sessions'), 200, 'session.list');
@@ -204,6 +241,19 @@ await check('another-principal-cannot-read-it', async () => {
   if (!a.token2) skip('one token given (pass --token2 for another principal)');
   refusal(await call('GET', `/sessions/${sid}`, { token: a.token2, client: clientB }), 404, 'not_found');
   refusal(await call('GET', `/sessions/${sid}/events`, { token: a.token2, client: clientB, query: '?since=0' }), 404, 'not_found');
+});
+
+await check('another-graphs-path-does-not-find-it', async () => {
+  const sid = needSession();
+  if (!otherBase) skip('the base names no graph (/g/<graph>)');
+  for (const [what, path, query] of [['read', `/sessions/${sid}`, ''], ['events', `/sessions/${sid}/events`, '?since=0']]) {
+    const r = await call('GET', path, { at: otherBase, query });
+    ensure(r.status === 404, () => `${what} through /g/${otherGraph}: expected 404, got ${show(r)}`);
+    if (r.body?.protocol === PROTOCOL) refusal(r, 404, 'not_found');
+  }
+  const list = await call('GET', '/sessions', { at: otherBase });
+  if (list.status === 200) ensure(!frameOf(list, 200, 'session.list').value.sessions.some((s) => s.sessionId === sid), `listed through /g/${otherGraph}`);
+  return `through ${otherBase.replace(/^https?:\/\/[^/]+/, '')}`;
 });
 
 await check('a-command-without-the-lease-is-lease-required', async () => {
@@ -228,6 +278,69 @@ await check('a-command-from-another-client-is-lease-held', async () => {
   const error = refusal(await policy('suggest', clientB), 409, 'lease_held');
   ensure(error.details?.holder?.clientId === clientA, `details.holder is ${JSON.stringify(error.details?.holder)}`);
   ensure(error.details?.canTakeOver === true, `same principal, another client: canTakeOver is ${error.details?.canTakeOver}`);
+});
+
+let lastClaim;
+await check('a-second-client-of-the-same-principal-takes-over', async () => {
+  const sid = needSession();
+  if (!state.leased) skip('no lease (claim failed)');
+  const r = await call('POST', `/sessions/${sid}/claim`, { client: clientB, body: { requestId: rid('takeover'), takeover: true } });
+  const took = frameOf(r, 200, 'driver.claimed');
+  ensure(took.value?.lease?.clientId === clientB, `lease after takeover: ${JSON.stringify(took.value?.lease)}`);
+  ensure(took.value?.tookOverFrom?.clientId === clientA && typeof took.value.tookOverFrom.claimedAt === 'string', `tookOverFrom: ${JSON.stringify(took.value?.tookOverFrom)}`);
+  refusal(await policy('suggest', clientA), 409, 'lease_held');
+  // Give the lease back to the suite's driver, the same way.
+  const back = { requestId: rid('takeback'), takeover: true };
+  frameOf(await call('POST', `/sessions/${sid}/claim`, { body: back }), 200, 'driver.claimed');
+  lastClaim = back;
+  const { events } = await eventsSince(sid, 0);
+  const revoked = events.filter((e) => e.type === 'lease.revoked');
+  ensure(revoked.some((e) => e.payload?.clientId === clientA && e.payload?.by === clientB && e.payload?.reason === 'takeover'), `no lease.revoked {clientId: A, by: B, reason: takeover}: ${JSON.stringify(revoked.map((e) => e.payload))}`);
+});
+
+await check('the-replay-flag-is-where-documented-and-only-there', async () => {
+  const sid = needSession();
+  if (!lastClaim) skip('no claim to replay');
+  // The first answers carry no flag anywhere.
+  const first = await call('POST', '/sessions', { body: { ...createBody, requestId: rid('create-replay'), title: 'replay probe' } });
+  const made = frameOf(first, 201, 'session.created');
+  await call('DELETE', `/sessions/${made.value.session.sessionId}`);
+  ensure(made.replayed === undefined && made.value.replayed === undefined, `a first create carries replayed: ${show(first)}`);
+  // create: inside value.
+  const again = frameOf(await call('POST', '/sessions', { body: createBody }), 200, 'session.created');
+  ensure(again.value.replayed === true && again.replayed === undefined, `create replay: top-level replayed=${again.replayed}, value.replayed=${again.value.replayed}; expected only value.replayed`);
+  // claim, release, commands, chimes: beside the frame (top level).
+  const r = await call('POST', `/sessions/${sid}/claim`, { body: lastClaim });
+  const replay = frameOf(r, 200, 'driver.claimed');
+  ensure(replay.replayed === true && replay.value?.replayed === undefined, `claim replay: top-level replayed=${replay.replayed}, value.replayed=${replay.value?.replayed}; expected only the top level`);
+});
+
+await check('a-short-lease-expires-and-a-command-then-needs-one', async () => {
+  const sid = needSession();
+  if (!state.leased) skip('no lease (claim failed)');
+  const short = frameOf(await call('POST', `/sessions/${sid}/claim`, { body: { requestId: rid('short'), ttlMs: 1000 } }), 200, 'driver.claimed');
+  const left = Date.parse(short.value.lease.expiresAt) - Date.now();
+  ensure(left <= 1500, `ttlMs 1000 gave a lease ${left} ms long`);
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  refusal(await policy('suggest'), 409, 'lease_required');
+  const { events } = await eventsSince(sid, 0);
+  ensure(events.some((e) => e.type === 'lease.expired' && e.payload?.clientId === clientA), 'no lease.expired event for the suite client');
+  frameOf(await call('POST', `/sessions/${sid}/claim`, { body: { requestId: rid('claim') } }), 200, 'driver.claimed');
+  return `lease.expired after ${1300} ms`;
+});
+
+await check('lease-events-carry-the-documented-payloads', async () => {
+  const sid = needSession();
+  const { events } = await eventsSince(sid, 0);
+  const claimed = events.filter((e) => e.type === 'lease.claimed');
+  ensure(claimed.length > 0, 'no lease.claimed');
+  for (const e of claimed) {
+    const p = e.payload;
+    ensure(typeof p.clientId === 'string' && typeof p.principal === 'string' && typeof p.claimedAt === 'string' && !Number.isNaN(Date.parse(p.claimedAt)) && Number.isInteger(p.expiresAt),
+      `lease.claimed ${e.seq}: ${JSON.stringify(p)} (expected clientId, principal, claimedAt ISO, expiresAt epoch ms)`);
+  }
+  for (const e of events.filter((x) => x.type === 'lease.expired')) ensure(typeof e.payload.clientId === 'string', `lease.expired ${e.seq}: ${JSON.stringify(e.payload)}`);
+  return `${claimed.length} lease.claimed`;
 });
 
 await check('events-from-zero-arrive-in-order-with-no-gaps', async () => {
@@ -268,6 +381,29 @@ await check('long-poll-returns-at-wait-ms-when-idle', async () => {
   ensure(frame.value.cursor === cursor, `idle cursor ${frame.value.cursor}, expected ${cursor}`);
   ensure(r.ms >= 1300 && r.ms <= 4500, `waitMs=1500 answered after ${r.ms} ms`);
   return `${r.ms} ms`;
+});
+
+await check('a-long-poll-without-wait-ms-returns-at-once', async () => {
+  const sid = needSession();
+  const { cursor } = await eventsSince(sid, 0);
+  const r = await call('GET', `/sessions/${sid}/events`, { query: `?since=${cursor}` });
+  const frame = frameOf(r, 200, 'watch.completed');
+  ensure(frame.value.events.length === 0 && frame.value.cursor === cursor && frame.value.count === 0 && frame.value.more === false, `value ${JSON.stringify(frame.value)}`);
+  ensure(r.ms < 1000, `no waitMs, and it answered after ${r.ms} ms`);
+  return `${r.ms} ms`;
+});
+
+await check('rename-answers-the-summary', async () => {
+  const sid = needSession();
+  const requestId = rid('rename');
+  const title = `renamed ${run}`;
+  const r = await call('PATCH', `/sessions/${sid}`, { body: { requestId, title } });
+  const frame = frameOf(r, 200, 'session.renamed');
+  ensure(frame.requestId === requestId, `requestId not echoed: ${show(r)}`);
+  ensure(frame.value?.session?.sessionId === sid && frame.value.session.title === title, `value.session: ${JSON.stringify(frame.value).slice(0, 200)}`);
+  const { events } = await eventsSince(sid, 0);
+  ensure(events.some((e) => e.type === 'session.renamed' && e.payload?.title === title), 'no session.renamed event with the title');
+  frameOf(await call('PATCH', `/sessions/${sid}`, { body: { title: state.created.title ?? null } }), 200, 'session.renamed');
 });
 
 await check('long-poll-returns-early-when-an-event-lands', async () => {
@@ -329,14 +465,19 @@ await check('a-chime-lands-pending-under-suggest', async () => {
   const pending = (snapshot.value.chimes || []).find((c) => c.chimeId === chimeId);
   ensure(pending?.status === 'pending', `the snapshot's chimes do not hold ${chimeId} as pending: ${JSON.stringify(snapshot.value.chimes)}`);
   const { events } = await eventsSince(sid, 0);
-  ensure(events.some((e) => e.type === 'chime.received' && e.payload?.chime?.chimeId === chimeId), `no chime.received event for ${chimeId}`);
+  const received = events.find((e) => e.type === 'chime.received' && e.payload?.chime?.chimeId === chimeId);
+  ensure(received, `no chime.received event for ${chimeId}`);
+  const c = received.payload.chime;
+  ensure(c.author === 'ride-host' && c.delivery === 'follow_up' && c.text === 'a chime from the ride host suite' && c.status === 'pending' && typeof c.principal === 'string',
+    `chime.received payload.chime: ${JSON.stringify(c)} (expected chimeId, author, principal, delivery, text, status pending)`);
   return `${chimeId} by ${a.token2 ? 'another principal' : 'the same principal'}`;
 });
 
 await check('the-driver-resolves-a-pending-chime', async () => {
   const sid = needSession();
   if (!chimeId || !state.leased) skip('no pending chime or no lease');
-  frameOf(await call('POST', `/sessions/${sid}/commands`, { body: { requestId: rid('reject'), op: 'reject_chime', chimeId } }), 200, 'chime.rejected');
+  const rejected = frameOf(await call('POST', `/sessions/${sid}/commands`, { body: { requestId: rid('reject'), op: 'reject_chime', chimeId } }), 200, 'chime.rejected');
+  ensure(rejected.value?.chimeId === chimeId, `reject_chime value: ${JSON.stringify(rejected.value)}`);
   const snapshot = frameOf(await call('GET', `/sessions/${sid}`), 200, 'session.snapshot');
   ensure(!(snapshot.value.chimes || []).some((c) => c.chimeId === chimeId), `${chimeId} still pending after reject_chime`);
   refusal(await call('POST', `/sessions/${sid}/commands`, { body: { requestId: rid('reject'), op: 'reject_chime', chimeId } }), 409, 'chime_not_pending');
@@ -349,12 +490,33 @@ await check('a-chime-is-refused-while-the-room-observes', async () => {
   if (!state.leased) skip('no lease (claim failed)');
   frameOf(await policy('observe'), 200, 'room.policy');
   try {
+    const before = (await eventsSince(sid, 0)).cursor;
     const r = await call('POST', `/sessions/${sid}/chimes`, { token: a.token2 || a.token, client: clientB, body: { requestId: rid('chime'), author: 'ride-host', text: 'refused' } });
     const frame = frameOf(r, 200, 'chime.rejected');
     ensure(frame.value?.disposition === 'rejected' && frame.value?.policy === 'observe', `value ${JSON.stringify(frame.value)}`);
+    ensure(frame.value.chimeId === undefined, `a refused chime got an id: ${frame.value.chimeId}`);
+    const after = (await eventsSince(sid, 0)).cursor;
+    ensure(after === before, `a refused chime appended ${after - before} event(s)`);
   } finally {
     await policy('suggest');
   }
+});
+
+await check('a-no-model-host-refuses-text-as-model-unavailable', async () => {
+  const sid = needSession();
+  if (!a['no-model']) skip('the host has a model (pass --no-model for a host in the no-model profile)');
+  if (!state.leased) skip('no lease (claim failed)');
+  const before = (await eventsSince(sid, 0)).cursor;
+  for (const op of ['prompt', 'follow_up', 'steer']) {
+    refusal(await call('POST', `/sessions/${sid}/commands`, { body: { requestId: rid(op), op, text: 'hello' } }), 503, 'model_unavailable');
+  }
+  refusal(await call('POST', `/sessions/${sid}/commands`, { body: { requestId: rid('fork'), op: 'fork' } }), 409, 'nothing_to_fork');
+  refusal(await call('POST', '/sessions', { body: { requestId: rid('create-model'), claim: false, model: 'some/model' } }), 400, 'model_unavailable');
+  ensure(state.created.model === 'none/none', `a no-model host's session names model ${state.created.model}, not none/none`);
+  const aborted = frameOf(await call('POST', `/sessions/${sid}/commands`, { body: { requestId: rid('abort'), op: 'abort' } }), 200, 'command.accepted');
+  ensure(aborted.value?.command?.op === 'abort' && aborted.value.command.status === 'completed', `abort value: ${JSON.stringify(aborted.value)}`);
+  const { events } = await eventsSince(sid, before);
+  ensure(!events.some((e) => e.type === 'command.accepted' && e.payload?.op !== 'abort'), `a refused text command appended: ${JSON.stringify(events.map((e) => e.type))}`);
 });
 
 await check('release-frees-the-lease', async () => {
@@ -378,15 +540,24 @@ await check('an-unknown-session-is-not-found', async () => {
   refusal(await call('GET', `/sessions/${unknown}`), 404, 'not_found');
   refusal(await call('GET', `/sessions/${unknown}/events`, { query: '?since=0' }), 404, 'not_found');
   refusal(await call('POST', `/sessions/${unknown}/claim`, { body: { requestId: rid('claim') } }), 404, 'not_found');
+  // A refused event stream is a JSON error frame, not an SSE body.
+  refusal(await call('GET', `/sessions/${unknown}/events`, { query: '?since=0', accept: 'text/event-stream' }), 404, 'not_found');
 });
 
 await check('delete-removes-the-session', async () => {
   const sid = needSession();
   const stream = await openStream(sid, { since: 0 });
   try {
-    frameOf(await call('DELETE', `/sessions/${sid}`), 200, 'session.deleted');
+    const { cursor } = await eventsSince(sid, 0);
+    const waiting = call('GET', `/sessions/${sid}/events`, { query: `?since=${cursor}&waitMs=10000` });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const deleted = frameOf(await call('DELETE', `/sessions/${sid}`), 200, 'session.deleted');
+    ensure(deleted.value?.sessionId === sid && 'trashedAs' in deleted.value, `value ${JSON.stringify(deleted.value)} (expected sessionId and trashedAs, a string or null)`);
     state.sid = undefined;
     const last = await stream.next((e) => e.type === 'session.deleted', 5000);
+    const woke = frameOf(await waiting, 200, 'watch.completed');
+    ensure(woke.value.events.some((e) => e.type === 'session.deleted'), `a long-poll waiting across the delete got ${JSON.stringify(woke.value.events.map((e) => e.type))}`);
+    refusal(await call('GET', `/sessions/${sid}/events`, { query: `?since=${cursor}` }), 404, 'not_found');
     refusal(await call('GET', `/sessions/${sid}`), 404, 'not_found');
     const list = frameOf(await call('GET', '/sessions'), 200, 'session.list');
     ensure(!list.value.sessions.some((s) => s.sessionId === sid), 'still listed after delete');
