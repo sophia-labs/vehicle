@@ -16,10 +16,12 @@ ratatui-core = "0.1"
 ratatui-crossterm = { version = "0.1", default-features = false, features = ["crossterm_0_28"] }
 ratatui-textarea = { version = "0.9.2", default-features = false }
 ratatui-widgets = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "rustls-tls-native-roots"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 signal-hook = "0.3"
+# Where the Sophia home is and whether an engine serves it (the resolver every Sophia tool shares).
+sophia-home = { git = "https://github.com/sophia-labs/sophia-mcp", branch = "claude/trusting-shannon-wh8vif" }
 tempfile = "3.12"
 thiserror = "2.0"
 tokio = { version = "1.48", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "time"] }

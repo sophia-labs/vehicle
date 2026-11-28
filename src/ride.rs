@@ -128,6 +128,8 @@ pub struct RideEndpoint {
     pub visitor_id: Option<String>,
     /// The caller's own model key (`X-Model-Key`), when it brings one.
     pub model_key: Option<Credential>,
+    /// What to say when gardend does not answer: how the address was chosen and what to run.
+    pub unreachable_hint: Option<String>,
 }
 
 impl RideEndpoint {
@@ -156,6 +158,7 @@ impl RideEndpoint {
             client_id: client_id.to_string(),
             visitor_id: None,
             model_key: None,
+            unreachable_hint: None,
         })
     }
 
@@ -183,6 +186,12 @@ impl RideEndpoint {
     /// Send the caller's own model key with every request (`X-Model-Key`).
     pub fn with_model_key(mut self, key: Credential) -> Self {
         self.model_key = Some(key);
+        self
+    }
+
+    /// Say `hint` when gardend does not answer (which home was resolved and why, what to run).
+    pub fn with_unreachable_hint(mut self, hint: impl Into<String>) -> Self {
+        self.unreachable_hint = Some(hint.into());
         self
     }
 
@@ -781,8 +790,12 @@ impl RideClient {
 
     fn unreachable(&self, error: reqwest::Error) -> anyhow::Error {
         // reqwest's message names the URL, which carries no secret (the credential is a header).
+        let why = match &self.endpoint.unreachable_hint {
+            Some(hint) => hint.clone(),
+            None => String::from("is `gardend serve` running?"),
+        };
         anyhow!(error).context(format!(
-            "cannot reach gardend at {} (is `gardend serve` running?)",
+            "cannot reach gardend at {} ({why})",
             self.endpoint.gardend_url
         ))
     }

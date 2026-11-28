@@ -37,11 +37,13 @@ use vehicle::{
         project_json_document_path, project_ydoc_path, run_live_bridge_stdio,
         save_json_document_path, sync_ydoc_once_path,
     },
-    default_pi_pane, paired_pi_vim_spec, pi_cockpit_spec, render_session_preview,
+    default_pi_pane,
+    home::{self, EngineLookup, RecordState},
+    paired_pi_vim_spec, pi_cockpit_spec, render_session_preview,
     ride::{
-        ChimeRequest, CreateSession, Credential, DEFAULT_GARDEND_URL, Delivery, RideClient,
-        RideEndpoint, RideStdioOptions, RideTarget, WatchMode, is_ride_error, mint_id,
-        process_client_id, run_ride_stdio, short_session_id, user_message,
+        ChimeRequest, CreateSession, Credential, Delivery, RideClient, RideEndpoint,
+        RideStdioOptions, RideTarget, WatchMode, is_ride_error, mint_id, process_client_id,
+        run_ride_stdio, short_session_id, user_message,
     },
     run_cockpit_once, run_demo, seed_demo_document,
 };
@@ -109,6 +111,18 @@ enum Commands {
         settle_ms: u64,
         #[arg(long)]
         interactive: bool,
+    },
+    /// Print the Sophia home, the rule that chose it, and the address a ride would use.
+    Home {
+        /// The Sophia home [default: the shared rule].
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// gardend's address, as for a ride.
+        #[arg(long)]
+        gardend: Option<String>,
+        /// Print one JSON object (`home`, `rule`, `reason` as `sophia home --json`, plus `address`).
+        #[arg(long)]
+        json: bool,
     },
     /// List your ride sessions (on --graph, or on every graph).
     Sessions {
@@ -258,18 +272,24 @@ enum Commands {
 /// How a ride reaches its session: through gardend, as gardend's caller.
 #[derive(Debug, Clone, Args)]
 struct RideCli {
-    /// gardend's address.
-    #[arg(long, env = "VEHICLE_GARDEND", default_value = DEFAULT_GARDEND_URL)]
-    gardend: String,
+    /// gardend's address [default: $VEHICLE_GARDEND, else $SOPHIA_DOOR, else the engine serving the Sophia home
+    /// (its loopback.json), else http://127.0.0.1:7674].
+    #[arg(long)]
+    gardend: Option<String>,
+    /// The Sophia home whose engine and owner key to use [default: the shared rule; see `vehicle home`].
+    #[arg(long)]
+    home: Option<PathBuf>,
     /// The graph to bind (`/services/vehicle/g/<graph>`); a new session needs one.
     #[arg(long, env = "VEHICLE_GRAPH")]
     graph: Option<String>,
-    /// The profile's master key file, used when the token variable is unset [default: ~/sophia/selfhost-key.json].
+    /// The profile's master key file, used when the token variable is unset [default: the Sophia home's
+    /// selfhost-key.json].
     #[arg(long, env = "VEHICLE_KEY_FILE")]
     key_file: Option<PathBuf>,
-    /// The environment variable that holds a gardend token; when it is set it is used instead of the key.
-    #[arg(long, default_value = "VEHICLE_TOKEN")]
-    token_env: String,
+    /// The environment variable that holds a gardend token; when it is set it is used instead of the key
+    /// [default: VEHICLE_TOKEN, then SOPHIA_TOKEN].
+    #[arg(long)]
+    token_env: Option<String>,
     /// This client's id, the unit that holds the driver lease [default: one per process].
     #[arg(long, env = "VEHICLE_CLIENT_ID")]
     client_id: Option<String>,
@@ -292,25 +312,18 @@ impl RideCli {
             .client_id
             .clone()
             .unwrap_or_else(|| process_client_id(kind));
-        let endpoint = if self.goes_anonymous() {
+        let engine = engine_lookup(self.gardend.as_deref(), self.home.as_deref())?;
+        let endpoint = if self.goes_anonymous(&engine.url) {
             let visitor_id = match &self.visitor_id {
                 Some(id) => id.clone(),
                 None => kept_visitor_id()?,
             };
-            RideEndpoint::anonymous(
-                &self.gardend,
-                self.graph.as_deref(),
-                &visitor_id,
-                &client_id,
-            )?
+            RideEndpoint::anonymous(&engine.url, self.graph.as_deref(), &visitor_id, &client_id)?
         } else {
-            let key_file = match &self.key_file {
-                Some(path) => path.clone(),
-                None => default_key_file()?,
-            };
-            let credential = Credential::resolve(&self.token_env, &key_file)?;
-            RideEndpoint::new(&self.gardend, self.graph.as_deref(), credential, &client_id)?
+            let credential = self.credential(&engine)?;
+            RideEndpoint::new(&engine.url, self.graph.as_deref(), credential, &client_id)?
         };
+        let endpoint = endpoint.with_unreachable_hint(engine.unreachable_hint());
         let endpoint = match env::var(&self.model_key_env)
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -324,17 +337,79 @@ impl RideCli {
         RideClient::new(endpoint)
     }
 
+    /// The token variable when one is set, else the key file: `--key-file` / `VEHICLE_KEY_FILE`, else the owner
+    /// key of the Sophia home.
+    fn credential(&self, engine: &EngineLookup) -> Result<Credential> {
+        let names = home::token_names(self.token_env.as_deref());
+        if let Some((name, token)) =
+            home::token_from_env(self.token_env.as_deref(), &home::process_env)
+        {
+            return Credential::new(token).with_context(|| format!("the token in ${name}"));
+        }
+        let (key_file, whose) = match (&self.key_file, &engine.home) {
+            (Some(path), _) => (path.clone(), String::new()),
+            (None, Ok(resolved)) => (
+                resolved.dir.join(home::KEY_FILE),
+                format!(
+                    "; looked for the owner key of the Sophia home {} ({}; rule {}): run `sophia up` to set that home up, or set SOPHIA_HOME",
+                    resolved.dir.display(),
+                    resolved.rule.describe(),
+                    resolved.rule.id()
+                ),
+            ),
+            (None, Err(error)) => {
+                bail!("no credential: set {names} to a gardend token, or pass --key-file ({error})")
+            }
+        };
+        Credential::from_key_file(&key_file).with_context(|| {
+            format!(
+                "no credential: set {names} to a gardend token (`gardend token create --grant member`), or point --key-file at the profile's selfhost-key.json{whose}"
+            )
+        })
+    }
+
     /// No credential: asked for, or a gardend elsewhere with none configured (a public Sophia, given its URL).
-    fn goes_anonymous(&self) -> bool {
+    fn goes_anonymous(&self, gardend_url: &str) -> bool {
         if self.anonymous {
             return true;
         }
         let configured = self.key_file.is_some()
-            || env::var(&self.token_env)
-                .ok()
-                .is_some_and(|value| !value.trim().is_empty());
-        !configured && !is_loopback_url(&self.gardend)
+            || home::token_from_env(self.token_env.as_deref(), &home::process_env).is_some();
+        !configured && !is_loopback_url(gardend_url)
     }
+}
+
+/// The ride's address and the Sophia home it came from (see `vehicle::home`).
+fn engine_lookup(gardend: Option<&str>, home_flag: Option<&Path>) -> Result<EngineLookup> {
+    home::lookup(
+        gardend,
+        &home::process_env,
+        home::resolve_home_from_process(home_flag),
+        &RecordState::probe,
+    )
+}
+
+/// `vehicle home`: the Sophia home, the rule that chose it, and the address a ride would use.
+fn run_home(gardend: Option<&str>, home_flag: Option<&Path>, json_output: bool) -> Result<()> {
+    let engine = engine_lookup(gardend, home_flag)?;
+    if json_output {
+        println!("{}", engine.to_json());
+        return Ok(());
+    }
+    match &engine.home {
+        Ok(resolved) => {
+            println!("{}", resolved.dir.display());
+            println!(
+                "  rule     {} ({})",
+                resolved.rule.id(),
+                resolved.rule.describe()
+            );
+        }
+        Err(error) => println!("no home: {error}"),
+    }
+    println!("  record   {}", engine.record.id());
+    println!("  address  {} ({})", engine.url, engine.source.id());
+    Ok(())
 }
 
 /// `http(s)://127.0.0.1…`, `localhost` or `[::1]`: a gardend on this computer.
@@ -398,13 +473,6 @@ fn kept_visitor_id() -> Result<String> {
     #[cfg(not(unix))]
     fs::write(&path, format!("{id}\n")).with_context(|| format!("write {}", path.display()))?;
     Ok(id)
-}
-
-fn default_key_file() -> Result<PathBuf> {
-    let home = env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .ok_or_else(|| anyhow!("HOME is unset: pass --key-file"))?;
-    Ok(PathBuf::from(home).join("sophia/selfhost-key.json"))
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -544,6 +612,11 @@ fn main() -> Result<()> {
             let spec = pi_cockpit_spec(&graph_id, pane).settle_ms(settle_ms);
             run_cockpit_mode(spec, interactive)
         }
+        Commands::Home {
+            home,
+            gardend,
+            json,
+        } => run_home(gardend.as_deref(), home.as_deref(), json),
         Commands::Sessions { ride, json } => run_sessions(&ride, json),
         Commands::Room {
             session_id,
@@ -2048,7 +2121,8 @@ mod cli_tests {
         assert!(new);
         assert_eq!(title.as_deref(), Some("board"));
         assert_eq!(ride.graph.as_deref(), Some("led-badge"));
-        assert_eq!(ride.token_env, "VEHICLE_TOKEN");
+        assert_eq!(ride.token_env, None);
+        assert_eq!(ride.gardend, None);
 
         let cli = Cli::try_parse_from([
             "vehicle",

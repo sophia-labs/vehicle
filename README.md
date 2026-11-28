@@ -149,11 +149,18 @@ Every ride command takes:
 
 | flag | default | what |
 |---|---|---|
-| `--gardend <url>` | `$VEHICLE_GARDEND`, else `http://127.0.0.1:7674` | the gardend to go through |
+| `--gardend <url>` | `$VEHICLE_GARDEND`, else `$SOPHIA_DOOR`, else the engine serving the Sophia home (its `loopback.json`), else `http://127.0.0.1:7674` | the gardend to go through |
+| `--home <dir>` | `$SOPHIA_HOME`, else the shared rule (`vehicle home` prints it) | the Sophia home whose engine and owner key a ride uses |
 | `--graph <id>` | `$VEHICLE_GRAPH` | the graph to bind. A new session needs one. A room or ride opened by session id binds its session's graph itself |
-| `--key-file <path>` | `$VEHICLE_KEY_FILE`, else `~/sophia/selfhost-key.json` | the gardend profile's key (`{"key": ...}`) |
-| `--token-env <NAME>` | `VEHICLE_TOKEN` | a variable holding a gardend token (`gardend token create --grant member`), used instead of the key when set |
+| `--key-file <path>` | `$VEHICLE_KEY_FILE`, else the Sophia home's `selfhost-key.json` | the gardend profile's key (`{"key": ...}`) |
+| `--token-env <NAME>` | `VEHICLE_TOKEN`, then `SOPHIA_TOKEN` | a variable holding a gardend token (`gardend token create --grant member`), used instead of the key when set |
 | `--client-id <id>` | `$VEHICLE_CLIENT_ID`, else one per process | the client that holds the driver lease |
+
+The Sophia home is chosen by the same ordered rule every Sophia tool uses: `--home`, `SOPHIA_HOME`, the older
+`SOPHIA_MCP_PROFILE_DIR` and `GARDEN_PROFILE_DIR`, then `~/sophia`, the OS application-data profile or
+`~/.sophia-mcp/profile` if one exists, else `~/sophia`. `vehicle home [--json]` prints the home, the rule that chose
+it (the ids `sophia home --json` prints) and the address a ride would use. A `VEHICLE_*` variable wins over its
+`SOPHIA_*` counterpart when both are set.
 
 A key or token is sent only as `Authorization: Bearer …` to gardend. It is never printed, logged or put in a URL.
 

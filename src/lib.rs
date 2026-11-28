@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod home;
 pub mod ride;
 
 use anyhow::{Context, anyhow};
