@@ -3,12 +3,16 @@
 // alone, then corrected against the suite. It is a host in the no-model profile (docs/ride-protocol.md, "Hosts
 // without a model"): no model, no body; text commands answer 503 model_unavailable.
 //
-//   node serve.mjs --port <p> --token <t> [--token2 <t2>]
+//   node serve.mjs --port <p> --token <t> [--token2 <t2>] [--store memory | sqlite:<path>]
+//
+// --store sqlite:<path> keeps everything in one SQLite file (store-sqlite.mjs): sessions, the log, leases and the
+// idempotency records survive a restart, and each request that can write is one transaction.
 //
 // Routes at http://127.0.0.1:<p>/services/vehicle[/g/<graph>]/... ; each token is its own principal.
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { MemoryStore } from './store.mjs';
+import { SqliteStore } from './store-sqlite.mjs';
 
 const PROTOCOL = 'sophia.vehicle-ride.v2';
 const MAX_BODY = 256 * 1024;
@@ -19,7 +23,9 @@ const port = Number(arg('port'));
 const principals = new Map([[arg('token'), 'token:1'], [arg('token2'), 'token:2']].filter(([t]) => t));
 if (!Number.isInteger(port) || !arg('token')) { console.error('usage: serve.mjs --port <p> --token <t> [--token2 <t2>]'); process.exit(2); }
 
-const store = new MemoryStore();
+const storeArg = arg('store') ?? 'memory';
+if (storeArg !== 'memory' && !storeArg.startsWith('sqlite:')) { console.error('--store is memory or sqlite:<path>'); process.exit(2); }
+const store = storeArg === 'memory' ? new MemoryStore() : new SqliteStore(storeArg.slice('sqlite:'.length));
 
 // ---- frames and errors
 class RideError extends Error {
@@ -254,7 +260,7 @@ async function events(ctx, meta, url, req, res) {
   const waitMs = optInt(url.searchParams.get('waitMs'), 'waitMs') ?? 0;
   need(waitMs >= 0 && waitMs <= 30_000, 'waitMs is 0 to 30000');
   if (sse) return stream(sid, since, req, res);
-  let page = await store.readAfter(sid, since, PAGE);
+  let page = await store.readAfter(sid, since, PAGE, { committed: true });
   if (page.length === 0 && waitMs > 0) {
     await new Promise((resolve) => {
       const timer = setTimeout(done, waitMs);
@@ -262,7 +268,7 @@ async function events(ctx, meta, url, req, res) {
       req.on('close', done);
       function done() { clearTimeout(timer); off(); resolve(); }
     });
-    page = await store.readAfter(sid, since, PAGE);
+    page = await store.readAfter(sid, since, PAGE, { committed: true });
   }
   return frame(200, 'watch.completed', { events: page, cursor: page.at(-1)?.seq ?? since, count: page.length, more: page.length === PAGE });
 }
@@ -283,7 +289,7 @@ async function stream(sid, since, req, res) {
   const beat = setInterval(() => res.write(`: keep-alive ${cursor}\n\n`), 15_000);
   function end() { if (ended) return; ended = true; off(); clearInterval(beat); res.end(); }
   req.on('close', end);
-  for (let page; (page = await store.readAfter(sid, cursor, PAGE)).length && !ended;) page.forEach(write);
+  for (let page; (page = await store.readAfter(sid, cursor, PAGE, { committed: true })).length && !ended;) page.forEach(write);
   replaying = false;
   backlog.forEach(write);
   return null;
@@ -369,7 +375,11 @@ const server = http.createServer(async (req, res) => {
       need(v && typeof v === 'object' && !Array.isArray(v), 'the body is a JSON object');
       return v;
     };
-    const answer = await route(req, res, url, body);
+    // A store with transactions runs every request that can write as one (the events route only reads).
+    const reads = req.method === 'GET' && /\/events$/.test(url.pathname);
+    const answer = store.atomic && !reads
+      ? await store.atomic(() => route(req, res, url, body), (e) => e instanceof RideError)
+      : await route(req, res, url, body);
     if (answer) send(res, answer);
   } catch (e) {
     if (res.headersSent) return res.end();
@@ -377,5 +387,5 @@ const server = http.createServer(async (req, res) => {
     else { console.error(e); send(res, { status: 500, body: { protocol: PROTOCOL, type: 'error', code: 'internal_error', message: 'internal error' } }); }
   }
 });
-server.listen(port, '127.0.0.1', () => console.log(`ride host on http://127.0.0.1:${port}/services/vehicle/g/<graph>`));
+server.listen(port, '127.0.0.1', () => console.log(`ride host on http://127.0.0.1:${port}/services/vehicle/g/<graph> (store ${storeArg})`));
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { server.closeAllConnections(); server.close(() => process.exit(0)); });

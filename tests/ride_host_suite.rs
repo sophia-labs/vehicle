@@ -57,12 +57,16 @@ impl Drop for Reference {
     }
 }
 
-#[test]
-fn the_ride_host_suite_passes_on_the_reference_host() {
+fn node_available(test: &str) -> bool {
     if Command::new("node").arg("--version").output().is_err() {
-        eprintln!("SKIPPED the_ride_host_suite_passes_on_the_reference_host: node is not on PATH");
-        return;
+        eprintln!("SKIPPED {test}: node is not on PATH");
+        return false;
     }
+    true
+}
+
+/// Start the reference host with `store` (`memory` or `sqlite:<path>`) and run the suite at it.
+fn suite_on_reference_host(store: &str) {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -79,7 +83,9 @@ fn the_ride_host_suite_passes_on_the_reference_host() {
                 "--token2",
                 "ref-two",
             ])
+            .args(["--store", store])
             .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn the reference host"),
     );
@@ -91,4 +97,124 @@ fn the_ride_host_suite_passes_on_the_reference_host() {
     }
     let base = format!("http://127.0.0.1:{port}/services/vehicle/g/{GRAPH}");
     run_suite_with(&base, "ref-one", "ref-two", &["--no-model"], 0);
+}
+
+#[test]
+fn the_ride_host_suite_passes_on_the_reference_host() {
+    if !node_available("the_ride_host_suite_passes_on_the_reference_host") {
+        return;
+    }
+    suite_on_reference_host("memory");
+}
+
+#[test]
+fn the_ride_host_suite_passes_on_the_reference_host_on_sqlite() {
+    if !node_available("the_ride_host_suite_passes_on_the_reference_host_on_sqlite") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    suite_on_reference_host(&format!("sqlite:{}", dir.path().join("ride.db").display()));
+}
+
+/// `conformance/ride-host/durability.mjs`: SIGKILL and restart, idle, mid-write and with a long-poll waiting.
+fn durability(host: &[&str]) {
+    let output = Command::new("node")
+        .arg(repo_root().join("conformance/ride-host/durability.mjs"))
+        .args(host)
+        .args(["--loops", "5"])
+        .output()
+        .expect("run node");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && printed.contains(" 0 fail, 0 harness error, 0 skip"),
+        "durability {host:?}:\n{printed}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn the_sqlite_reference_host_survives_sigkill() {
+    if !node_available("the_sqlite_reference_host_survives_sigkill") {
+        return;
+    }
+    durability(&["--host", "reference"]);
+}
+
+/// A process group: wrangler, its inner node and workerd. Dropped, the whole group gets SIGKILL (they do not all
+/// stop on a TERM to the leader).
+struct Group(std::process::Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", self.0.id())])
+            .status();
+        let _ = self.0.wait();
+    }
+}
+
+/// The Durable Object host under the local Workers runtime; needs `pnpm install` in its directory.
+fn worker_host_installed(test: &str) -> bool {
+    let wrangler = repo_root().join("conformance/ride-host/worker-host/node_modules/.bin/wrangler");
+    if !wrangler.exists() {
+        eprintln!(
+            "SKIPPED {test}: pnpm install in conformance/ride-host/worker-host (the local Workers runtime)"
+        );
+        return false;
+    }
+    node_available(test)
+}
+
+#[test]
+fn the_durable_object_host_passes_the_suite_and_survives_sigkill() {
+    if !worker_host_installed("the_durable_object_host_passes_the_suite_and_survives_sigkill") {
+        return;
+    }
+    // The suite, against `wrangler dev --local` on a temporary state directory.
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut command = Command::new(
+        repo_root().join("conformance/ride-host/worker-host/node_modules/.bin/wrangler"),
+    );
+    command
+        .current_dir(repo_root().join("conformance/ride-host/worker-host"))
+        .args([
+            "dev",
+            "--local",
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .arg("--persist-to")
+        .arg(dir.path())
+        .args(["--var", "RIDE_TOKENS:ref-one=token:1,ref-two=token:2"])
+        .args([
+            "--show-interactive-dev-session=false",
+            "--log-level",
+            "warn",
+        ])
+        .env("WRANGLER_SEND_METRICS", "false")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Its own process group, so the drop below ends wrangler and the runtime it starts.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let host = Group(command.spawn().expect("spawn wrangler"));
+    let base = format!("http://127.0.0.1:{port}/services/vehicle/g/{GRAPH}");
+    let health = format!("http://127.0.0.1:{port}/services/vehicle/health");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !reqwest::blocking::get(&health).is_ok_and(|r| r.status().is_success()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wrangler dev did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    run_suite_with(&base, "ref-one", "ref-two", &["--no-model"], 0);
+    drop(host);
+    durability(&["--host", "worker"]);
 }

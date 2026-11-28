@@ -281,6 +281,37 @@ An error frame is `{protocol, type: "error", code, message, details?}` with the 
 | 500 | `internal_error`, `fork_failed` | |
 | 503 | `model_unavailable` (a command), `isolation_unavailable`, `credit_pool_exhausted` | |
 
+## Durability
+
+What a host keeps across a crash and a restart (a process killed with SIGKILL and started again on the same
+state). Each rule names its row of `node conformance/ride-host/durability.mjs` as `{durability: <row>}`; that
+script kills the host idle, in the middle of a write, and with a long-poll and a stream waiting.
+
+- **What was answered is kept.** A request whose answer reached the client is durable: its events, its lease
+  change and its idempotency record ({durability: the-log-is-intact-with-no-gap-and-no-repeat}).
+- **A request is all or nothing.** A crash in the middle of a request leaves none of its writes
+  ({durability: a-write-killed-midway-left-nothing-behind}). A client that saw no answer cannot tell whether it
+  landed, so it retries with the same `requestId`: the host replays the recorded answer if it landed, runs it
+  otherwise, and either way its effect is in the log exactly once ({durability: its-retry-runs-once},
+  {durability: every-request-lands-exactly-once-after-retry}). A recorded answer replays across a restart with
+  the marker in its one place ({durability: an-idempotent-request-retried-across-the-restart-gets-its-recorded-answer}).
+- **The log** comes back as it was: same events, same `seq`, no gap, no repeat. A reconnect with `since=N` or
+  `Last-Event-ID: N` gets every event after `N` exactly once
+  ({durability: since-n-after-the-restart-misses-nothing-and-replays-nothing},
+  {durability: last-event-id-after-the-restart-misses-nothing-and-replays-nothing}).
+- **The lease survives the restart unchanged** (a rule written in round 6; before it the document only said the
+  lease is rebuilt from the log): the same holder, the same `expiresAt`, and the TTL keeps running by the wall
+  clock while the host is down. The holder may go on commanding without claiming again; another client still gets
+  `lease_held`; a lease whose `expiresAt` passed during the outage is expired at the first request after it
+  ({durability: the-lease-survives-the-restart-unchanged}). Pending chimes and the room policy survive too
+  ({durability: a-pending-chime-survives-the-restart}).
+- **Waiting requests end.** A long-poll or a stream open at the crash ends with a connection error, never with an
+  invented answer; the client reconnects with its cursor
+  ({durability: the-waiting-long-poll-ends-at-the-kill},
+  {durability: a-reconnected-long-poll-gets-the-next-event-and-nothing-invented}).
+- **Subscribers hear only what committed**: an event goes to a stream or a waiting long-poll only once its
+  request's writes are durable, so a client never sees an event a crash then takes back.
+
 ## For a second host
 
 The routes are the easy part. A host must also provide:
@@ -296,8 +327,31 @@ The routes are the easy part. A host must also provide:
 6. **Isolation by principal and graph**: a session not the caller's is indistinguishable from none (404).
 7. **Authentication**: 401 for a bad credential, one stable principal per credential.
 
-Start from `conformance/ride-host/reference-host/` (`store.mjs` is the storage interface a single-writer SQL host
-would implement). The suite runs its checks in this order, which is also the order to make them pass: the
+Start from `conformance/ride-host/reference-host/`: `store.mjs` is the storage interface, `store-sqlite.mjs` its
+SQLite implementation (`serve.mjs --store sqlite:<path>`), and `conformance/ride-host/worker-host/` the same schema
+in a Durable Object.
+
+**A worked SQL schema** (`reference-host/schema.mjs`, used by both), with the invariant each constraint enforces:
+
+| constraint | invariant |
+|---|---|
+| `sessions.session_id PRIMARY KEY` | a session id is assigned once |
+| `sessions.principal`, `graph_id NOT NULL`; index `(principal, graph_id) WHERE deleted = 0` | every session has an owner and a graph; listing is the owner's live sessions on one graph |
+| `sessions.deleted IN (0, 1)` | delete is a flag: the session stops listing and reading, its log stays (a trash) |
+| `events PRIMARY KEY (session_id, seq)` | no repeat: one event per `seq` per session |
+| `events.seq >= 1` and trigger `events_no_gap` (`NEW.seq` must be the session's last `seq` + 1) | no gap, from 1 |
+| triggers `events_no_update`, `events_no_delete` | append-only: an event is never changed or removed |
+| `events.payload`, `sessions.meta`, `leases.lease`, `idem.frame` `json_valid` | what is stored is JSON a reader can parse |
+| `events.session_id REFERENCES sessions` | no event without its session |
+| `leases.session_id PRIMARY KEY`, `version >= 0` | one lease row per session; a compare-and-set on `version` changes it, so two writers cannot both take it |
+| `idem PRIMARY KEY (scope, key)` | one recorded answer per idempotency key (the scopes in "The envelope") |
+
+The append is one statement, `INSERT INTO events ... SELECT ?, coalesce(max(seq), 0) + 1, ... RETURNING seq`, so
+the `seq` is chosen and written together. Each request that can write is one transaction (`BEGIN IMMEDIATE` ...
+`COMMIT` in Node; `transactionSync` in a Durable Object, whose SQL API refuses `BEGIN`), its idempotency record
+written last inside it; a refusal commits what it noticed on the way (an expired lease), any other failure rolls
+back. On a laptop the SQLite file has one writer, so the host runs one writing request at a time (and the events
+route, which only reads, outside them, seeing committed events only). The suite runs its checks in this order, which is also the order to make them pass: the
 refusals (`a-bad-token-is-refused`, `an-overlong-client-id-is-refused`); create and idempotency
 (`create-returns-session-and-id`, `create-replays-the-same-request-id`,
 `request-id-reused-with-another-body-conflicts`, `create-without-a-graph-is-graph-required`); listing and isolation
@@ -329,8 +383,9 @@ with `--no-model` only, and the lease verbs). It creates two sessions (one delet
 the end and releases any lease it took; a host with a trash keeps two entries per run. `--unbound-base` is
 derived from `--base` when it ends in `/g/<graph>` and is not a door address. It exits 1 when a check is red.
 Rows are `suite check result ms reason`, as in sophia-mcp's conformance; `--json` writes one record per line and
-a summary line. `cargo test --test ride_host_suite` runs it against the shipped host (bare and door) and the
-reference host.
+a summary line. `node conformance/ride-host/durability.mjs [--host reference | --host worker]` is the crash test
+of "Durability". `cargo test --test ride_host_suite` runs the suite against the shipped host (bare and door) and
+the reference host (memory and SQLite), and the crash test against the SQLite and Durable Object hosts.
 
 ## Open questions
 
