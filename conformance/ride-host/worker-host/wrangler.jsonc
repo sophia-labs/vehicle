@@ -1,0 +1,16 @@
+// The ride host as Durable Objects, for the local Workers runtime only: `wrangler dev --local`. Never deployed:
+// no account, no routes. Tokens come from the RIDE_TOKENS variable ("token=principal,..."), passed with --var.
+{
+  "name": "ride-worker-host",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "send_metrics": false,
+  "workers_dev": false,
+  "durable_objects": {
+    "bindings": [
+      { "name": "GRAPH", "class_name": "RideGraph" },
+      { "name": "DIRECTORY", "class_name": "Directory" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RideGraph", "Directory"] }]
+}

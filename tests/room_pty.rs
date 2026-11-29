@@ -426,3 +426,25 @@ fn a_room_branches_before_a_message_and_duplicates() {
         "leaving gave the copy's wheel back"
     );
 }
+
+#[test]
+fn a_room_streams_through_a_door_address() {
+    if !host_available("a_room_streams_through_a_door_address") {
+        return;
+    }
+    let host = FauxHost::start(true);
+    // No --graph: the door address binds it. The event stream keeps the door's prefix.
+    let mut room = Tty::spawn(
+        &host.door_url(GRAPH),
+        &host.key_file,
+        &["room", "--new", "--client-id", "door-room"],
+    );
+    room.wait_text("driver=you");
+    room.wait_text("sse");
+    room.type_keys("hello door\r");
+    room.wait_text("faux heard: hello door");
+    let observer = host.owner("observer");
+    let sessions = observer.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].graph_id, GRAPH);
+}

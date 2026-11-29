@@ -1,0 +1,10 @@
+{
+  "name": "ride-worker-host",
+  "private": true,
+  "type": "module",
+  "description": "A storage-only ride host as a Cloudflare Durable Object, for the local Workers runtime only.",
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261110.1",
+    "wrangler": "4.160.1"
+  }
+}

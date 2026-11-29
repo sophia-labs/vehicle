@@ -29,6 +29,10 @@
  *   otherwise       answers at once.
  * Every answer is `faux heard: <that message>`, streamed as text deltas.
  *
+ * The front also answers the door address grammar a gardend serves (`/o/<owner>/g/<graph>/...`, owner
+ * `user:owner`): the prefix is stripped and binds its graph, so `/o/user:owner/g/<graph>/services/vehicle/...` is
+ * `/services/vehicle/g/<graph>/...`; a `/g/<other>` path under it is refused (403), a wrong owner is 404.
+ *
  * When ready it prints one JSON line: {"host": "<url>", "front": "<url>" | null}.
  */
 
@@ -44,6 +48,8 @@ import { createRideServer, DEFAULT_PUBLIC_SETTINGS, VehicleHost } from "../src/i
 
 const HOLD_MS = 120_000;
 const MOUNT = "/services/vehicle";
+/** The one owner of every graph on a local gardend, as its door names it. */
+const DOOR_OWNER = "user:owner";
 const GRAPH_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
 /** What gardend drops from a caller before it forwards (garden `docs/local-service-hosting.md`). */
 const DROPPED = [/^authorization$/, /^cookie$/, /^cf-access-/, /^x-user-/, /^x-graph-/, /^x-sophia-/, /^x-internal-/, /^x-pn-/, /^x-visitor-id$/, /^host$/, /^connection$/];
@@ -143,6 +149,17 @@ function startFront(tokens: Record<string, { principal: string; role: string }>)
 			response.end(JSON.stringify({ error }));
 		};
 		const url = new URL(request.url ?? "/", "http://front");
+		const door = /^\/o\/([^/]+)\/g\/([^/]+)(\/.*)?$/.exec(url.pathname);
+		if (door) {
+			const [, owner = "", graph = "", rest = "/"] = door;
+			if (decodeURIComponent(owner) !== DOOR_OWNER || !GRAPH_SEGMENT.test(decodeURIComponent(graph))) return fail(404, "graph not found");
+			const bound = decodeURIComponent(graph);
+			if (rest !== MOUNT && !rest.startsWith(`${MOUNT}/`)) return fail(404, "not found");
+			const inner = rest.slice(MOUNT.length);
+			const named = /^\/g\/([^/]*)/.exec(inner)?.[1];
+			if (named !== undefined && named !== bound) return fail(403, "the path names another graph than the door");
+			url.pathname = named === undefined ? `${MOUNT}/g/${bound}${inner}` : rest;
+		}
 		if (url.pathname !== MOUNT && !url.pathname.startsWith(`${MOUNT}/`)) return fail(404, "not found");
 		const bearer = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
 		const visitorId = request.headers["x-visitor-id"];

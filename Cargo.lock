@@ -770,6 +770,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1526,6 +1527,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -1601,6 +1603,18 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-native-certs"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
+dependencies = [
+ "openssl-probe",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
 ]
 
 [[package]]
@@ -1864,6 +1878,15 @@ checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sophia-home"
+version = "0.1.0"
+source = "git+https://github.com/sophia-labs/sophia-mcp?branch=claude%2Ftrusting-shannon-wh8vif#c02cd01efd9b1c8d922daf1395970e2446619bbd"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2342,6 +2365,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "sophia-home",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

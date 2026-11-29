@@ -120,7 +120,11 @@ impl Credential {
 /// a public Sophia), and this client.
 #[derive(Debug, Clone)]
 pub struct RideEndpoint {
+    /// gardend's address: a bare engine (`http://127.0.0.1:7674`) or a door address bound to one graph
+    /// (`http://127.0.0.1:7674/o/<owner>/g/<graph>`, the shape hosted Sophia hands out). No trailing slash.
     pub gardend_url: String,
+    /// The graph a door address binds (its `/o/<owner>/g/<graph>` tail). A ride through it stays on that graph.
+    pub door_graph: Option<String>,
     pub graph_id: Option<String>,
     pub credential: Option<Credential>,
     pub client_id: String,
@@ -128,6 +132,8 @@ pub struct RideEndpoint {
     pub visitor_id: Option<String>,
     /// The caller's own model key (`X-Model-Key`), when it brings one.
     pub model_key: Option<Credential>,
+    /// What to say when gardend does not answer: how the address was chosen and what to run.
+    pub unreachable_hint: Option<String>,
 }
 
 impl RideEndpoint {
@@ -137,10 +143,7 @@ impl RideEndpoint {
         credential: Credential,
         client_id: &str,
     ) -> Result<Self> {
-        let gardend_url = gardend_url.trim().trim_end_matches('/').to_string();
-        if !(gardend_url.starts_with("http://") || gardend_url.starts_with("https://")) {
-            bail!("--gardend must be an http(s) URL, such as {DEFAULT_GARDEND_URL}");
-        }
+        let (gardend_url, door_graph) = parse_gardend_address(gardend_url)?;
         let graph_id = graph_id
             .map(str::trim)
             .filter(|graph| !graph.is_empty())
@@ -148,14 +151,23 @@ impl RideEndpoint {
         if let Some(graph) = &graph_id {
             validate_graph_id(graph)?;
         }
+        let graph_id = match (&door_graph, graph_id) {
+            (Some(door), Some(graph)) if *door != graph => bail!(
+                "--graph {graph} disagrees with the address {gardend_url}, which is bound to the graph {door}: drop --graph (or VEHICLE_GRAPH), or use that graph's address"
+            ),
+            (Some(door), _) => Some(door.clone()),
+            (None, graph) => graph,
+        };
         validate_client_id(client_id)?;
         Ok(Self {
             gardend_url,
+            door_graph,
             graph_id,
             credential: Some(credential),
             client_id: client_id.to_string(),
             visitor_id: None,
             model_key: None,
+            unreachable_hint: None,
         })
     }
 
@@ -186,6 +198,12 @@ impl RideEndpoint {
         self
     }
 
+    /// Say `hint` when gardend does not answer (which home was resolved and why, what to run).
+    pub fn with_unreachable_hint(mut self, hint: impl Into<String>) -> Self {
+        self.unreachable_hint = Some(hint.into());
+        self
+    }
+
     /// `<gardend>/services/vehicle`, or `<gardend>/services/vehicle/g/<graph>` when a graph is bound.
     pub fn base_url(&self) -> String {
         match &self.graph_id {
@@ -193,6 +211,71 @@ impl RideEndpoint {
             None => format!("{}{SERVICE_MOUNT}", self.gardend_url),
         }
     }
+}
+
+/// Split gardend's address into its base (scheme, authority and path, repeated and trailing slashes removed) and
+/// the graph a door address binds: a path ending in `/o/<owner>/g/<graph>` (percent-encoding decoded).
+pub fn parse_gardend_address(address: &str) -> Result<(String, Option<String>)> {
+    let address = address.trim();
+    let Some((scheme, rest)) = address
+        .strip_prefix("http://")
+        .map(|rest| ("http://", rest))
+        .or_else(|| {
+            address
+                .strip_prefix("https://")
+                .map(|rest| ("https://", rest))
+        })
+    else {
+        bail!("--gardend must be an http(s) URL, such as {DEFAULT_GARDEND_URL}");
+    };
+    if rest.contains(['?', '#']) {
+        bail!("gardend's address {address} must not carry a query or a fragment");
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() {
+        bail!("gardend's address {address} names no host");
+    }
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let door_graph = match segments.as_slice() {
+        [.., "o", owner, "g", graph] => {
+            let decode = |segment: &str| {
+                percent_decode(segment)
+                    .ok_or_else(|| anyhow!("{address}: {segment:?} is not a valid path segment"))
+            };
+            decode(owner)?;
+            let graph = decode(graph)?;
+            validate_graph_id(&graph)
+                .with_context(|| format!("the door address {address} names the graph {graph:?}"))?;
+            Some(graph)
+        }
+        _ => None,
+    };
+    let mut base = format!("{scheme}{authority}");
+    for segment in &segments {
+        base.push('/');
+        base.push_str(segment);
+    }
+    Ok((base, door_graph))
+}
+
+fn percent_decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = segment.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub fn validate_graph_id(graph: &str) -> Result<()> {
@@ -752,7 +835,15 @@ impl RideClient {
     /// The same client bound to another graph (or to none).
     pub fn bound_to(&self, graph_id: Option<&str>) -> Result<Self> {
         let mut endpoint = self.endpoint.clone();
-        endpoint.graph_id = graph_id.map(str::to_string);
+        endpoint.graph_id = match (&endpoint.door_graph, graph_id) {
+            (Some(door), Some(graph)) if door != graph => bail!(
+                "the address {} is bound to the graph {door}, not {graph}",
+                endpoint.gardend_url
+            ),
+            // A door address cannot be unbound: it stays on its graph.
+            (Some(door), _) => Some(door.clone()),
+            (None, graph) => graph.map(str::to_string),
+        };
         if let Some(graph) = &endpoint.graph_id {
             validate_graph_id(graph)?;
         }
@@ -781,8 +872,12 @@ impl RideClient {
 
     fn unreachable(&self, error: reqwest::Error) -> anyhow::Error {
         // reqwest's message names the URL, which carries no secret (the credential is a header).
+        let why = match &self.endpoint.unreachable_hint {
+            Some(hint) => hint.clone(),
+            None => String::from("is `gardend serve` running?"),
+        };
         anyhow!(error).context(format!(
-            "cannot reach gardend at {} (is `gardend serve` running?)",
+            "cannot reach gardend at {} ({why})",
             self.endpoint.gardend_url
         ))
     }
@@ -1563,6 +1658,76 @@ mod tests {
         assert!(RideEndpoint::new("http://h", None, credential, "two words").is_err());
         assert!(validate_session_id("4dfec34f-7ba9-44b8-8010-f41887b1475f").is_ok());
         assert!(validate_session_id("../capsule").is_err());
+    }
+
+    #[test]
+    fn a_door_address_binds_its_graph_and_keeps_its_prefix() {
+        let credential = Credential::new("token").unwrap();
+        let new =
+            |url: &str, graph: Option<&str>| RideEndpoint::new(url, graph, credential.clone(), "c");
+        // A bare engine, with stray slashes.
+        let bare = new("http://127.0.0.1:7674//", None).unwrap();
+        assert_eq!(bare.gardend_url, "http://127.0.0.1:7674");
+        assert_eq!(bare.door_graph, None);
+        // A door address: the graph comes from it, the prefix stays on every URL, no double slashes.
+        for url in [
+            "http://127.0.0.1:7674/o/user:owner/g/notes",
+            "http://127.0.0.1:7674/o/user:owner/g/notes/",
+            "http://127.0.0.1:7674//o//user:owner/g/notes//",
+        ] {
+            let door = new(url, None).unwrap();
+            assert_eq!(
+                door.gardend_url, "http://127.0.0.1:7674/o/user:owner/g/notes",
+                "{url}"
+            );
+            assert_eq!(door.door_graph.as_deref(), Some("notes"));
+            assert_eq!(door.graph_id.as_deref(), Some("notes"));
+            assert_eq!(
+                door.base_url(),
+                "http://127.0.0.1:7674/o/user:owner/g/notes/services/vehicle/g/notes"
+            );
+        }
+        // A hosted base with its own path in front, and a percent-encoded owner and graph.
+        let hosted = new("https://api.example/x/o/user%3Aowner/g/notes%2Dv2", None).unwrap();
+        assert_eq!(hosted.door_graph.as_deref(), Some("notes-v2"));
+        assert_eq!(
+            hosted.base_url(),
+            "https://api.example/x/o/user%3Aowner/g/notes%2Dv2/services/vehicle/g/notes-v2"
+        );
+        // --graph may repeat the bound graph, never contradict it.
+        assert!(new("http://h/o/user:owner/g/notes", Some("notes")).is_ok());
+        let error = new("http://h/o/user:owner/g/notes", Some("other")).unwrap_err();
+        assert!(
+            format!("{error}").contains("bound to the graph notes"),
+            "{error}"
+        );
+        // A path that is not a door is kept as a base and binds nothing.
+        let based = new("https://h/sophia/", Some("g1")).unwrap();
+        assert_eq!(based.base_url(), "https://h/sophia/services/vehicle/g/g1");
+        assert_eq!(based.door_graph, None);
+        assert!(new("http://h/o/user:owner/g/..", None).is_err());
+        assert!(new("http://h/?x=1", None).is_err());
+        assert!(new("http:///o/a/g/b", None).is_err());
+        // A client cannot be moved off its door's graph, nor unbound from it.
+        let client = RideClient::new(new("http://h/o/user:owner/g/notes", None).unwrap()).unwrap();
+        assert!(client.bound_to(Some("other")).is_err());
+        assert_eq!(
+            client
+                .bound_to(None)
+                .unwrap()
+                .endpoint()
+                .graph_id
+                .as_deref(),
+            Some("notes")
+        );
+        assert_eq!(
+            client
+                .for_session_graph("notes")
+                .unwrap()
+                .endpoint()
+                .base_url(),
+            "http://h/o/user:owner/g/notes/services/vehicle/g/notes"
+        );
     }
 
     #[test]

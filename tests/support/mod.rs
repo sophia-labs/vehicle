@@ -217,6 +217,29 @@ impl FauxHost {
     }
 }
 
+impl FauxHost {
+    /// This host's front as a door address bound to `graph` (`<front>/o/user:owner/g/<graph>`), the shape hosted
+    /// Sophia hands a client.
+    pub fn door_url(&self, graph: &str) -> String {
+        format!("{}/o/user:owner/g/{graph}", self.front_url)
+    }
+
+    /// The `vehicle` binary with its address in `SOPHIA_DOOR` and `token` in `SOPHIA_TOKEN`, as another Sophia
+    /// tool would hand them over; no `VEHICLE_*` address or key, and a home of its own (never the real one).
+    pub fn vehicle_at(&self, address: &str, token: &str, args: &[&str]) -> Command {
+        let mut command = self.vehicle(args);
+        command
+            .env_remove("VEHICLE_GARDEND")
+            .env_remove("VEHICLE_KEY_FILE")
+            .env_remove("SOPHIA_MCP_PROFILE_DIR")
+            .env_remove("GARDEN_PROFILE_DIR")
+            .env("SOPHIA_HOME", self.dir.path().join("home"))
+            .env("SOPHIA_DOOR", address)
+            .env("SOPHIA_TOKEN", token);
+        command
+    }
+}
+
 impl Drop for FauxHost {
     fn drop(&mut self) {
         let _ = self.child.kill();
